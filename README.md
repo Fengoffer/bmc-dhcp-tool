@@ -4,7 +4,13 @@ DHCP 工具是一款面向 macOS 的中文图形化 BMC 临时地址工具。它
 
 已打包软件包位于 [`dist/DHCP工具.dmg`](dist/DHCP工具.dmg)。
 
-![DHCP 工具界面](screenshots/dhcp-allocation.png)
+DHCP 分配界面：
+
+![DHCP 分配界面](screenshots/dhcp-allocation.png)
+
+IP 探测界面：
+
+![IP 探测界面](screenshots/bmc-discovery.png)
 
 ## 支持功能
 
