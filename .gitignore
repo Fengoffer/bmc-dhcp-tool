@@ -3,5 +3,4 @@
 .worktrees/
 .build/
 docs/
-dist/*
-!dist/DHCP工具.dmg
+dist/

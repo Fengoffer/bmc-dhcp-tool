@@ -2,7 +2,7 @@
 
 DHCP 工具是一款面向 macOS 的中文图形化 BMC 临时地址工具。它适合服务器直连维护场景：Mac 通过有线网卡连接服务器 BMC 管理口，应用在隔离链路上提供临时 DHCP 地址分配，并辅助发现固定地址的 BMC。
 
-已打包软件包位于 [`dist/DHCP工具.dmg`](dist/DHCP工具.dmg)。
+已打包软件包请在 [GitHub Releases](https://github.com/Fengoffer/bmc-dhcp-tool/releases) 下载 `DHCP工具.dmg`。
 
 DHCP 分配界面：
 
