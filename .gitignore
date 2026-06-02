@@ -1,0 +1,7 @@
+.DS_Store
+.superpowers/
+.worktrees/
+.build/
+docs/
+dist/*
+!dist/DHCP工具.dmg
