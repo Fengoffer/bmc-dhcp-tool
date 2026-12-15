@@ -59,13 +59,20 @@ public final class PassiveARPWatcher: @unchecked Sendable {
             process.arguments = ["-an"]
 
             let pipe = Pipe()
+            let errorPipe = Pipe()
             process.standardOutput = pipe
-            process.standardError = Pipe()
+            process.standardError = errorPipe
 
             do {
                 try process.run()
-                process.waitUntilExit()
+                // Read the pipe to completion BEFORE waiting for exit. On a
+                // large/flat network `arp -an` can emit more than the ~64KB pipe
+                // buffer; calling waitUntilExit() first would deadlock because
+                // arp blocks writing while we block waiting. Draining stderr too
+                // for the same reason.
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                _ = errorPipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
                 return String(data: data, encoding: .utf8) ?? ""
             } catch {
                 return ""

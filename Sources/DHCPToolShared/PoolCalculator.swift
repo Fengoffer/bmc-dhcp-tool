@@ -7,7 +7,6 @@ public struct AddressPool: Codable, Equatable, Sendable {
 
 public enum PoolValidationError: Error, Equatable, LocalizedError, Sendable {
     case interfaceInactive
-    case interfaceNotWired
     case startAddressOutsideSubnet
     case startAddressIsNetworkAddress
     case startAddressIsBroadcastAddress
@@ -17,14 +16,13 @@ public enum PoolValidationError: Error, Equatable, LocalizedError, Sendable {
     case endAddressIsBroadcastAddress
     case endAddressIsServerAddress
     case endAddressBeforeStartAddress
+    case serverAddressInsidePool
     case emptyPool
 
     public var errorDescription: String? {
         switch self {
         case .interfaceInactive:
             return "所选网卡不可用"
-        case .interfaceNotWired:
-            return "请选择有线网卡"
         case .startAddressOutsideSubnet:
             return "开始 IP 必须和所选网卡位于同一网段"
         case .startAddressIsNetworkAddress:
@@ -43,6 +41,8 @@ public enum PoolValidationError: Error, Equatable, LocalizedError, Sendable {
             return "结束 IP 不能是 Mac 本机地址"
         case .endAddressBeforeStartAddress:
             return "结束 IP 不能小于开始 IP"
+        case .serverAddressInsidePool:
+            return "地址池不能包含 Mac 本机地址，请调整开始或结束 IP"
         case .emptyPool:
             return "地址池没有可用地址"
         }
@@ -58,7 +58,6 @@ public enum PoolCalculator {
 
     public static func calculate(interface: NetworkInterface, poolStart: IPv4Address, poolEnd: IPv4Address, subnetMask: IPv4Address? = nil) throws -> AddressPool {
         guard interface.isActive else { throw PoolValidationError.interfaceInactive }
-        guard interface.isWired else { throw PoolValidationError.interfaceNotWired }
 
         let effectiveMask = subnetMask ?? interface.subnetMask
         let network = interface.ipv4Address.networkAddress(mask: effectiveMask)
@@ -78,6 +77,15 @@ public enum PoolCalculator {
         guard poolEnd != interface.ipv4Address else { throw PoolValidationError.endAddressIsServerAddress }
         guard poolStart <= poolEnd else { throw PoolValidationError.endAddressBeforeStartAddress }
 
+        // The server's own address must never fall within the assignable range,
+        // otherwise the allocator could hand the host's IP to a client and cause
+        // an address conflict. (The allocator also skips it at runtime, but
+        // rejecting it here keeps the usable pool size honest.)
+        let server = interface.ipv4Address
+        guard server < poolStart || server > poolEnd else {
+            throw PoolValidationError.serverAddressInsidePool
+        }
+
         return AddressPool(poolStart: poolStart, poolEnd: poolEnd)
     }
 
@@ -86,11 +94,21 @@ public enum PoolCalculator {
         poolStart: IPv4Address,
         subnetMask: IPv4Address? = nil,
         routerAddress: IPv4Address? = nil,
-        dnsServers: [IPv4Address] = []
+        dnsServers: [IPv4Address] = [],
+        leaseDurationSeconds: TimeInterval = 3600,
+        releaseOnDisconnect: Bool = false
     ) throws -> DHCPConfig {
         let effectiveMask = subnetMask ?? interface.subnetMask
         let pool = try calculate(interface: interface, poolStart: poolStart, subnetMask: effectiveMask)
-        return makeConfig(interface: interface, pool: pool, subnetMask: effectiveMask, routerAddress: routerAddress, dnsServers: dnsServers)
+        return makeConfig(
+            interface: interface,
+            pool: pool,
+            subnetMask: effectiveMask,
+            routerAddress: routerAddress,
+            dnsServers: dnsServers,
+            leaseDurationSeconds: leaseDurationSeconds,
+            releaseOnDisconnect: releaseOnDisconnect
+        )
     }
 
     public static func makeConfig(
@@ -99,11 +117,21 @@ public enum PoolCalculator {
         poolEnd: IPv4Address,
         subnetMask: IPv4Address? = nil,
         routerAddress: IPv4Address? = nil,
-        dnsServers: [IPv4Address] = []
+        dnsServers: [IPv4Address] = [],
+        leaseDurationSeconds: TimeInterval = 3600,
+        releaseOnDisconnect: Bool = false
     ) throws -> DHCPConfig {
         let effectiveMask = subnetMask ?? interface.subnetMask
         let pool = try calculate(interface: interface, poolStart: poolStart, poolEnd: poolEnd, subnetMask: effectiveMask)
-        return makeConfig(interface: interface, pool: pool, subnetMask: effectiveMask, routerAddress: routerAddress, dnsServers: dnsServers)
+        return makeConfig(
+            interface: interface,
+            pool: pool,
+            subnetMask: effectiveMask,
+            routerAddress: routerAddress,
+            dnsServers: dnsServers,
+            leaseDurationSeconds: leaseDurationSeconds,
+            releaseOnDisconnect: releaseOnDisconnect
+        )
     }
 
     private static func makeConfig(
@@ -111,7 +139,9 @@ public enum PoolCalculator {
         pool: AddressPool,
         subnetMask: IPv4Address,
         routerAddress: IPv4Address?,
-        dnsServers: [IPv4Address]
+        dnsServers: [IPv4Address],
+        leaseDurationSeconds: TimeInterval,
+        releaseOnDisconnect: Bool
     ) -> DHCPConfig {
         return DHCPConfig(
             interfaceId: interface.systemInterfaceId,
@@ -119,7 +149,8 @@ public enum PoolCalculator {
             subnetMask: subnetMask,
             poolStart: pool.poolStart,
             poolEnd: pool.poolEnd,
-            leaseDurationSeconds: 60,
+            leaseDurationSeconds: leaseDurationSeconds,
+            releaseOnDisconnect: releaseOnDisconnect,
             routerAddress: routerAddress,
             dnsServers: dnsServers
         )

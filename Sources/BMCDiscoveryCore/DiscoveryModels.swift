@@ -28,6 +28,7 @@ public enum DiscoverySource: Equatable, Codable, Sendable {
     case passiveTraffic
     case dhcpHint
     case tcpPort(Int)
+    case udpPort(Int)
 
     public var displayName: String {
         switch self {
@@ -38,6 +39,8 @@ public enum DiscoverySource: Equatable, Codable, Sendable {
         case .tcpPort(443): return "HTTPS 响应"
         case .tcpPort(623): return "IPMI 端口"
         case .tcpPort(let port): return "端口 \(port) 响应"
+        case .udpPort(623): return "IPMI RMCP 响应"
+        case .udpPort(let port): return "UDP \(port) 响应"
         }
     }
 }

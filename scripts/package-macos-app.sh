@@ -6,13 +6,17 @@ cd "$ROOT_DIR"
 
 APP_NAME="${APP_NAME:-DHCP 工具}"
 BUNDLE_ID="${BUNDLE_ID:-com.dhcp-tool.app}"
-VERSION="${VERSION:-1.0.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
+VERSION="${VERSION:-1.1.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-6}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 DMG_ROOT="$DIST_DIR/dmg-root"
 DMG_PATH="$DIST_DIR/DHCP工具.dmg"
 SIGN_IDENTITY="${CODE_SIGN_IDENTITY:--}"
+CLIENT_REQUIREMENT="${DHCP_HELPER_CLIENT_REQUIREMENT:-}"
+HELPER_PLIST="$APP_BUNDLE/Contents/Library/LaunchDaemons/com.dhcp-tool.helper.plist"
+
+bash "$ROOT_DIR/scripts/check-macos-signing-policy.sh"
 
 require_tool() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -29,7 +33,7 @@ generate_icon_if_needed() {
     if [[ -d "$composer_source" ]]; then
         source_reference="$composer_source/icon.json"
     fi
-    if [[ -f "$icon_output" && "$icon_output" -nt "$source_reference" ]]; then
+    if [[ -f "$icon_output" && ! "$source_reference" -nt "$icon_output" ]]; then
         return
     fi
 
@@ -117,6 +121,21 @@ write_info_plist() {
 PLIST
 }
 
+configure_helper_client_requirement() {
+    if [[ "${USE_PRIVILEGED_HELPER:-0}" != "1" || -z "$CLIENT_REQUIREMENT" ]]; then
+        return
+    fi
+
+    if ! plutil -extract EnvironmentVariables xml1 -o /dev/null "$HELPER_PLIST" 2>/dev/null; then
+        plutil -insert EnvironmentVariables -xml '<dict/>' "$HELPER_PLIST"
+    fi
+    if plutil -extract EnvironmentVariables.DHCP_HELPER_CLIENT_REQUIREMENT raw "$HELPER_PLIST" >/dev/null 2>&1; then
+        plutil -replace EnvironmentVariables.DHCP_HELPER_CLIENT_REQUIREMENT -string "$CLIENT_REQUIREMENT" "$HELPER_PLIST"
+    else
+        plutil -insert EnvironmentVariables.DHCP_HELPER_CLIENT_REQUIREMENT -string "$CLIENT_REQUIREMENT" "$HELPER_PLIST"
+    fi
+}
+
 sign_bundle() {
     if [[ "${SKIP_CODESIGN:-0}" == "1" ]]; then
         echo "Skipping codesign"
@@ -132,10 +151,28 @@ sign_bundle() {
 
 require_tool swift
 require_tool hdiutil
+require_tool plutil
 generate_icon_if_needed
 
-swift build -c release --product DHCPToolApp -Xswiftc -DRELEASE_APP
-swift build -c release --product DHCPHelper
+build_args=(-c release)
+if [[ "${UNIVERSAL:-0}" == "1" ]]; then
+    require_tool lipo
+    build_args+=(--arch arm64 --arch x86_64)
+fi
+
+if [[ "${USE_PRIVILEGED_HELPER:-0}" == "1" ]]; then
+    swift build "${build_args[@]}" --product DHCPToolApp -Xswiftc -DRELEASE_APP
+else
+    swift build "${build_args[@]}" --product DHCPToolApp
+fi
+swift build "${build_args[@]}" --product DHCPHelper
+bin_dir="$(swift build "${build_args[@]}" --show-bin-path)"
+if [[ "${UNIVERSAL:-0}" == "1" ]]; then
+    for arch in arm64 x86_64; do
+        lipo "$bin_dir/DHCPToolApp" -verify_arch "$arch"
+        lipo "$bin_dir/DHCPHelper" -verify_arch "$arch"
+    done
+fi
 
 rm -rf "$APP_BUNDLE" "$DMG_ROOT" "$DMG_PATH"
 mkdir -p \
@@ -143,17 +180,18 @@ mkdir -p \
     "$APP_BUNDLE/Contents/Resources" \
     "$APP_BUNDLE/Contents/Library/LaunchDaemons"
 
-cp "$ROOT_DIR/.build/release/DHCPToolApp" "$APP_BUNDLE/Contents/MacOS/DHCPToolApp"
-cp "$ROOT_DIR/.build/release/DHCPHelper" "$APP_BUNDLE/Contents/MacOS/DHCPHelper"
+cp "$bin_dir/DHCPToolApp" "$APP_BUNDLE/Contents/MacOS/DHCPToolApp"
+cp "$bin_dir/DHCPHelper" "$APP_BUNDLE/Contents/MacOS/DHCPHelper"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$ROOT_DIR/Resources/VendorOUI.json" "$APP_BUNDLE/Contents/Resources/VendorOUI.json"
 cp "$ROOT_DIR/Resources/LaunchDaemons/com.dhcp-tool.helper.plist" \
-    "$APP_BUNDLE/Contents/Library/LaunchDaemons/com.dhcp-tool.helper.plist"
+    "$HELPER_PLIST"
 chmod +x "$APP_BUNDLE/Contents/MacOS/DHCPToolApp" "$APP_BUNDLE/Contents/MacOS/DHCPHelper"
 
 write_info_plist
+configure_helper_client_requirement
 plutil -lint "$APP_BUNDLE/Contents/Info.plist"
-plutil -lint "$APP_BUNDLE/Contents/Library/LaunchDaemons/com.dhcp-tool.helper.plist"
+plutil -lint "$HELPER_PLIST"
 sign_bundle
 
 mkdir -p "$DMG_ROOT"

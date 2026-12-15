@@ -27,7 +27,7 @@ public enum HelperRegistrationError: Error, LocalizedError {
 }
 
 public struct HelperRegistration {
-    public static let currentRegistrationVersion = 2
+    public static let currentRegistrationVersion = 3
     public static let registrationVersionKey = "DHCPTool.HelperRegistrationVersion"
     public static let registrationBundlePathKey = "DHCPTool.HelperRegistrationBundlePath"
 

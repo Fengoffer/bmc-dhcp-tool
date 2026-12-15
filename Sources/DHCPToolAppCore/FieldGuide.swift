@@ -43,11 +43,11 @@ public enum FieldGuideBuilder {
 
     private static func interfaceStep(_ selectedInterface: NetworkInterface?) -> FieldGuideStep {
         guard let selectedInterface else {
-            return FieldGuideStep(id: "interface", title: "选择有线网卡", detail: "请选择连接 BMC 管理口的有线网卡", state: .failed)
+            return FieldGuideStep(id: "interface", title: "选择网络接口", detail: "请选择连接 BMC 管理口的网卡或 USB 扩展坞接口", state: .failed)
         }
         return FieldGuideStep(
             id: "interface",
-            title: "选择有线网卡",
+            title: "选择网络接口",
             detail: "\(selectedInterface.displayName) · \(selectedInterface.systemInterfaceId) · \(selectedInterface.ipv4Address)",
             state: .passed
         )

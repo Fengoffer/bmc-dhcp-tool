@@ -2,6 +2,9 @@ import Foundation
 import DHCPToolAppCore
 
 let helperRegistrationTests: [TestCase] = [
+    TestCase(name: "HelperRegistrationTests.currentVersionForcesUpdatedHelperPolicy") {
+        try expectEqual(HelperRegistration.currentRegistrationVersion, 3)
+    },
     TestCase(name: "HelperRegistrationTests.refreshesEnabledServiceWhenVersionIsOld") {
         let service = FakeHelperService(status: .enabled)
         let defaults = try makeIsolatedDefaults()

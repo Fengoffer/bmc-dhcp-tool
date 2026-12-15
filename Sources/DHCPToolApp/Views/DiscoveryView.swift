@@ -6,8 +6,13 @@ import SwiftUI
 
 struct DiscoveryView: View {
     @ObservedObject var viewModel: DiscoveryViewModel
-    private let browserOpener = BrowserOpener()
-    private let vendorLookup = VendorLookup()
+    // Built once and shared, not per-render: VendorLookup reads and decodes an
+    // OUI JSON file from disk in its initializer, which previously ran on the
+    // main thread on every SwiftUI body evaluation during a scan.
+    private static let browserOpener = BrowserOpener()
+    private static let vendorLookup = VendorLookup()
+    private var browserOpener: BrowserOpener { Self.browserOpener }
+    private var vendorLookup: VendorLookup { Self.vendorLookup }
 
     var body: some View {
         ScrollView {
@@ -48,7 +53,7 @@ struct DiscoveryView: View {
     private var controls: some View {
         ModernPanel(title: "探测控制", systemImage: "slider.horizontal.3") {
             HStack(spacing: 12) {
-                Picker("有线网卡", selection: $viewModel.selectedInterface) {
+                Picker("网络接口", selection: $viewModel.selectedInterface) {
                     ForEach(viewModel.interfaces) { item in
                         Text(interfaceLabel(item)).tag(Optional(item))
                     }
@@ -130,7 +135,7 @@ struct DiscoveryView: View {
                         }
                         .help("复制 IP 地址")
                         Button {
-                            if let url = browserOpener.url(for: result.ipAddress) {
+                            if let url = browserOpener.url(for: result) {
                                 NSWorkspace.shared.open(url)
                             }
                         } label: {

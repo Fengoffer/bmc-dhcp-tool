@@ -1,4 +1,5 @@
 import BMCDiscoveryCore
+import DHCPToolShared
 
 let discoveryTargetGeneratorTests: [TestCase] = [
     TestCase(name: "DiscoveryTargetGeneratorTests.generatesCommonBMCSubnetsInOrder") {
@@ -13,5 +14,19 @@ let discoveryTargetGeneratorTests: [TestCase] = [
         try expectThrows(DiscoveryTargetError.tooManyTargets(limit: 10, actual: 2032)) {
             _ = try DiscoveryTargetGenerator.commonBMCTargets(maxTargets: 10)
         }
+    },
+    TestCase(name: "DiscoveryTargetGeneratorTests.prioritizesSelectedInterfaceSubnet") {
+        let targets = try DiscoveryTargetGenerator.commonBMCTargets(
+            preferredAddress: try IPv4Address("192.168.8.100"),
+            maxTargets: 4096
+        )
+
+        try expectEqual(targets.first?.address.description, "192.168.8.1")
+        try expectEqual(targets.first?.label, "192.168.8.0/24")
+        try expectEqual(
+            targets.filter { $0.label == "192.168.8.0/24" }.count,
+            253
+        )
+        try expect(!targets.contains { $0.address.description == "192.168.8.100" }, "The selected interface address must not be probed as a device")
     }
 ]
