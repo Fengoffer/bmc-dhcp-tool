@@ -64,6 +64,50 @@ let sharedCoreTests: [TestCase] = [
         try expectEqual(pool.poolStart.description, "10.10.10.10")
         try expectEqual(pool.poolEnd.description, "10.10.10.250")
     },
+    TestCase(name: "PoolCalculatorTests.makeConfigUsesDefaultOneHourLease") {
+        let interface = NetworkInterface(
+            id: "en7@10.10.10.100",
+            systemInterfaceId: "en7",
+            displayName: "AX88179A",
+            ipv4Address: try IPv4Address("10.10.10.100"),
+            subnetMask: try IPv4Address("255.255.255.0"),
+            isWired: true,
+            isActive: true
+        )
+
+        let config = try PoolCalculator.makeConfig(
+            interface: interface,
+            poolStart: try IPv4Address("10.10.10.101"),
+            poolEnd: try IPv4Address("10.10.10.150")
+        )
+
+        try expectEqual(config.leaseDurationSeconds, DHCPConfig(
+            interfaceId: "en7",
+            serverAddress: try IPv4Address("10.10.10.100"),
+            subnetMask: try IPv4Address("255.255.255.0"),
+            poolStart: try IPv4Address("10.10.10.101"),
+            poolEnd: try IPv4Address("10.10.10.150")
+        ).leaseDurationSeconds)
+    },
+    TestCase(name: "PoolCalculatorTests.allowsSystemIPv4InterfaceEvenWhenNotMarkedWired") {
+        let interface = NetworkInterface(
+            id: "en7",
+            displayName: "AX88179A",
+            ipv4Address: try IPv4Address("10.10.10.100"),
+            subnetMask: try IPv4Address("255.255.255.0"),
+            isWired: false,
+            isActive: true
+        )
+
+        let pool = try PoolCalculator.calculate(
+            interface: interface,
+            poolStart: try IPv4Address("10.10.10.101"),
+            poolEnd: try IPv4Address("10.10.10.120")
+        )
+
+        try expectEqual(pool.poolStart.description, "10.10.10.101")
+        try expectEqual(pool.poolEnd.description, "10.10.10.120")
+    },
     TestCase(name: "PoolCalculatorTests.rejectsEndIpBeforeStartIp") {
         let interface = NetworkInterface(
             id: "en5",
@@ -114,6 +158,25 @@ let sharedCoreTests: [TestCase] = [
         }
         try expectThrows(PoolValidationError.startAddressIsServerAddress) {
             _ = try PoolCalculator.calculate(interface: interface, poolStart: try IPv4Address("192.168.8.1"))
+        }
+    },
+    TestCase(name: "PoolCalculatorTests.rejectsServerAddressInsidePoolRange") {
+        // Server is 192.168.8.10, sitting inside an explicit 192.168.8.2-50 pool.
+        let interface = NetworkInterface(
+            id: "en5",
+            displayName: "USB LAN",
+            ipv4Address: try IPv4Address("192.168.8.10"),
+            subnetMask: try IPv4Address("255.255.255.0"),
+            isWired: true,
+            isActive: true
+        )
+
+        try expectThrows(PoolValidationError.serverAddressInsidePool) {
+            _ = try PoolCalculator.calculate(
+                interface: interface,
+                poolStart: try IPv4Address("192.168.8.2"),
+                poolEnd: try IPv4Address("192.168.8.50")
+            )
         }
     }
 ]

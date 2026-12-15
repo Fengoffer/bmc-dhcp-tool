@@ -102,7 +102,7 @@ public enum DiagnosticsExporter {
             lines.append("- \(item.displayName) · \(item.systemInterfaceId) · \(item.ipv4Address) / \(item.subnetMask) · wired=\(item.isWired) active=\(item.isActive)")
         }
         if snapshot.interfaces.isEmpty {
-            lines.append("- 未发现有线 IPv4 网卡")
+            lines.append("- 未发现可用于 DHCP 的有线网卡")
         }
         lines.append("")
         lines.append("## 租约")

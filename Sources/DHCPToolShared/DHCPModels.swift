@@ -45,6 +45,8 @@ public struct DHCPConfig: Codable, Equatable, Sendable {
     public let poolStart: IPv4Address
     public let poolEnd: IPv4Address
     public let leaseDurationSeconds: TimeInterval
+    /// Local disconnect policy. DHCP option 51 always carries a positive duration.
+    public let releaseOnDisconnect: Bool
     public let routerAddress: IPv4Address?
     public let dnsServers: [IPv4Address]
 
@@ -55,6 +57,7 @@ public struct DHCPConfig: Codable, Equatable, Sendable {
         poolStart: IPv4Address,
         poolEnd: IPv4Address,
         leaseDurationSeconds: TimeInterval = 3600,
+        releaseOnDisconnect: Bool = false,
         routerAddress: IPv4Address? = nil,
         dnsServers: [IPv4Address] = []
     ) {
@@ -64,8 +67,34 @@ public struct DHCPConfig: Codable, Equatable, Sendable {
         self.poolStart = poolStart
         self.poolEnd = poolEnd
         self.leaseDurationSeconds = leaseDurationSeconds
+        self.releaseOnDisconnect = releaseOnDisconnect
         self.routerAddress = routerAddress
         self.dnsServers = dnsServers
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case interfaceId
+        case serverAddress
+        case subnetMask
+        case poolStart
+        case poolEnd
+        case leaseDurationSeconds
+        case releaseOnDisconnect
+        case routerAddress
+        case dnsServers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        interfaceId = try container.decode(String.self, forKey: .interfaceId)
+        serverAddress = try container.decode(IPv4Address.self, forKey: .serverAddress)
+        subnetMask = try container.decode(IPv4Address.self, forKey: .subnetMask)
+        poolStart = try container.decode(IPv4Address.self, forKey: .poolStart)
+        poolEnd = try container.decode(IPv4Address.self, forKey: .poolEnd)
+        leaseDurationSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .leaseDurationSeconds) ?? 3600
+        releaseOnDisconnect = try container.decodeIfPresent(Bool.self, forKey: .releaseOnDisconnect) ?? false
+        routerAddress = try container.decodeIfPresent(IPv4Address.self, forKey: .routerAddress)
+        dnsServers = try container.decodeIfPresent([IPv4Address].self, forKey: .dnsServers) ?? []
     }
 }
 
@@ -75,7 +104,12 @@ public struct DHCPLease: Codable, Equatable, Identifiable, Sendable {
         case acknowledged
     }
 
-    public var id: String { clientMacAddress }
+    public var id: String {
+        if let clientIdentifier, !clientIdentifier.isEmpty {
+            return "CLIENT-ID:\(clientIdentifier.uppercased())"
+        }
+        return "MAC:\(clientMacAddress.uppercased())"
+    }
     public let clientMacAddress: String
     public let assignedAddress: IPv4Address
     public let assignedAt: Date
@@ -85,6 +119,9 @@ public struct DHCPLease: Codable, Equatable, Identifiable, Sendable {
     public let vendorClassIdentifier: String?
     public let clientIdentifier: String?
     public let bmcHint: String?
+    /// Preserves how the last ACK was delivered when a BMC sometimes omits
+    /// Option 61. Absent on legacy payloads, which require an exact ID match.
+    public let acknowledgedByMAC: Bool?
 
     public init(
         clientMacAddress: String,
@@ -95,7 +132,8 @@ public struct DHCPLease: Codable, Equatable, Identifiable, Sendable {
         hostName: String? = nil,
         vendorClassIdentifier: String? = nil,
         clientIdentifier: String? = nil,
-        bmcHint: String? = nil
+        bmcHint: String? = nil,
+        acknowledgedByMAC: Bool? = nil
     ) {
         self.clientMacAddress = clientMacAddress
         self.assignedAddress = assignedAddress
@@ -106,6 +144,7 @@ public struct DHCPLease: Codable, Equatable, Identifiable, Sendable {
         self.vendorClassIdentifier = vendorClassIdentifier
         self.clientIdentifier = clientIdentifier
         self.bmcHint = bmcHint
+        self.acknowledgedByMAC = acknowledgedByMAC
     }
 }
 

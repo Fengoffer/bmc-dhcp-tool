@@ -34,10 +34,24 @@ public enum DiscoveryTargetGenerator {
         ("172.16.0", "172.16.0.0/24")
     ]
 
-    public static func commonBMCTargets(maxTargets: Int = 4096) throws -> [DiscoveryTarget] {
-        let targets = try commonSubnets.flatMap { subnet in
-            try (1...254).map { host in
-                DiscoveryTarget(address: try IPv4Address("\(subnet.prefix).\(host)"), label: subnet.label)
+    public static func commonBMCTargets(
+        preferredAddress: IPv4Address? = nil,
+        maxTargets: Int = 4096
+    ) throws -> [DiscoveryTarget] {
+        var subnets = commonSubnets
+        if let preferredAddress {
+            let raw = preferredAddress.rawValue
+            let prefix = "\((raw >> 24) & 0xff).\((raw >> 16) & 0xff).\((raw >> 8) & 0xff)"
+            let preferredSubnet = (prefix: prefix, label: "\(prefix).0/24")
+            subnets.removeAll { $0.prefix == prefix }
+            subnets.insert(preferredSubnet, at: 0)
+        }
+
+        let targets = try subnets.flatMap { subnet in
+            try (1...254).compactMap { host -> DiscoveryTarget? in
+                let address = try IPv4Address("\(subnet.prefix).\(host)")
+                guard address != preferredAddress else { return nil }
+                return DiscoveryTarget(address: address, label: subnet.label)
             }
         }
         guard targets.count <= maxTargets else {

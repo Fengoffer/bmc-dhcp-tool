@@ -6,47 +6,148 @@ public final class AppViewModel: ObservableObject {
     @Published public var interfaces: [NetworkInterface] = []
     @Published public var selectedInterface: NetworkInterface? {
         didSet {
-            guard oldValue?.id != selectedInterface?.id else { return }
-            guard canEditConfiguration else { return }
+            guard canEditConfiguration, !isRestoringSettings else { return }
+            if let selectedInterface {
+                if let saved = pendingInterfaceSettings, matches(saved, on: selectedInterface) {
+                    pendingInterfaceSettings = nil
+                    restorePool(saved, on: selectedInterface)
+                    recalculatePool()
+                    return
+                }
+                pendingInterfaceSettings = nil
+            } else if let oldValue, hasLoadedSettings {
+                let saved = settingsStore.load()
+                if saved.selectedInterfaceId == oldValue.id { pendingInterfaceSettings = saved }
+            }
+            if let oldValue, let selectedInterface,
+               oldValue.systemInterfaceId == selectedInterface.systemInterfaceId,
+               oldValue.ipv4Address == selectedInterface.ipv4Address {
+                if oldValue.subnetMask != selectedInterface.subnetMask {
+                    refreshMaskDefaults(from: oldValue.subnetMask, to: selectedInterface)
+                }
+                return
+            }
+            if let oldValue, oldValue.systemInterfaceId != selectedInterface?.systemInterfaceId {
+                leases.removeAll()
+            } else if let selectedInterface, !leases.isEmpty {
+                let mask = selectedInterface.subnetMask
+                let server = selectedInterface.ipv4Address
+                leases.removeAll { $0.assignedAddress == server || !$0.assignedAddress.isInSameSubnet(as: server, mask: mask) }
+            }
             populateDefaults(force: true)
             recalculatePool()
         }
     }
-    @Published public var startIPText = ""
-    @Published public var endIPText = ""
-    @Published public var subnetMaskText = ""
+    @Published public var startIPText = "" {
+        didSet { if editingAddressFields && oldValue != startIPText { usesCustomPool = true } }
+    }
+    @Published public var endIPText = "" {
+        didSet { if editingAddressFields && oldValue != endIPText { usesCustomPool = true } }
+    }
+    @Published public var subnetMaskText = "" {
+        didSet {
+            if editingAddressFields, oldValue != subnetMaskText {
+                usesCustomSubnetMask = normalizedAddressInput(subnetMaskText) != selectedInterface?.subnetMask.description
+            }
+        }
+    }
     @Published public var gatewayText = ""
     @Published public var dnsText = ""
+    @Published public var leaseDurationMinutes = 0 {
+        didSet {
+            guard oldValue != leaseDurationMinutes else { return }
+            let bounded = min(10_080, max(0, leaseDurationMinutes))
+            if bounded != leaseDurationMinutes {
+                leaseDurationMinutes = bounded
+            }
+            guard !isRestoringSettings else { return }
+            persistSettingsIfLoaded()
+        }
+    }
     @Published public var poolRangeText = "请选择网卡并输入地址池"
     @Published public var status: ServiceStatus = .stopped
-    @Published public var leases: [DHCPLease] = []
+    @Published public var leases: [DHCPLease] = [] {
+        didSet { scheduleLeaseExpiry() }
+    }
     @Published public var logs: [String] = []
     @Published public var errorMessage: String?
     @Published public var preflightStatusText = "启动前检查：待检查"
     @Published public var diagnosticsExportMessage: String?
+    @Published public var autoStartOnInterfaceAttach = true {
+        didSet {
+            guard oldValue != autoStartOnInterfaceAttach else { return }
+            guard !isRestoringSettings else { return }
+            persistSettingsIfLoaded()
+            logs.insert(autoStartOnInterfaceAttach ? "已开启：插入有线网卡时自动启用 DHCP" : "已关闭：插入有线网卡时不自动启用 DHCP", at: 0)
+        }
+    }
+    @Published public var reconnectGraceSeconds: TimeInterval = 45 {
+        didSet {
+            guard oldValue != reconnectGraceSeconds else { return }
+            guard !isRestoringSettings else { return }
+            reconnectGraceSeconds = max(0.05, min(300, reconnectGraceSeconds))
+            persistSettingsIfLoaded()
+        }
+    }
+    @Published public private(set) var isWaitingForReconnect = false
 
     private let interfaceProvider: NetworkInterfaceProviding
     private let helperClient: HelperClientProtocol
     private let conflictChecker: PoolConflictChecking
     private let settingsStore: AppSettingsStoring
     private let startTimeoutSeconds: TimeInterval
+    @Published private var isMaintainingHelper = false
     private var hasLoadedSettings = false
+    private var pendingInterfaceSettings: DHCPToolAppSettings?
+    private var usesCustomPool = false
+    private var usesCustomSubnetMask = false
+    private var applyingDefaults = false
+    private var editingAddressFields: Bool { !isRestoringSettings && !applyingDefaults }
+    private var isRestoringSettings = false
+    private var hasCompletedInitialInterfaceRefresh = false
+    private var pendingReconnectInterface: NetworkInterface?
+    private var leaseExpiryTask: Task<Void, Never>?
+    private var reconnectGraceTask: Task<Void, Never>?
+    private var startAttemptGeneration: UInt64 = 0
+    private var pendingStart: (requestID: UUID, task: Task<Void, Error>)?
+    private var service: (requestID: UUID, config: DHCPConfig)?
 
     public init(
         interfaceProvider: NetworkInterfaceProviding = NetworkInterfaceProvider(),
         helperClient: HelperClientProtocol = XPCHelperClient(),
         conflictChecker: PoolConflictChecking = ActivePoolConflictChecker(),
         settingsStore: AppSettingsStoring = UserDefaultsAppSettingsStore(),
-        startTimeoutSeconds: TimeInterval = 8
+        startTimeoutSeconds: TimeInterval = 8,
+        reconnectGraceSeconds: TimeInterval = 45,
+        leaseDurationMinutes: Int = 0
     ) {
         self.interfaceProvider = interfaceProvider
         self.helperClient = helperClient
         self.conflictChecker = conflictChecker
         self.settingsStore = settingsStore
         self.startTimeoutSeconds = startTimeoutSeconds
-        self.helperClient.onEvent = { [weak self] event in
-            Task { @MainActor in
-                self?.handle(event: event)
+        self.reconnectGraceSeconds = reconnectGraceSeconds
+        self.leaseDurationMinutes = min(10_080, max(0, leaseDurationMinutes))
+        bindService(nil)
+    }
+
+    private func bindService(_ binding: (requestID: UUID, config: DHCPConfig)?) {
+        service = binding
+        let requestID = binding?.requestID
+        // Helper and XPC notifications can originate on any queue. Only the
+        // inner task owns UI state, including the final session ID check.
+        helperClient.setEventHandler(for: requestID) { @Sendable [weak self] event in
+            Task { @MainActor [weak self] in
+                // Recheck after the actor hop. A stop or a later start may have
+                // completed while this notification was waiting for the UI.
+                guard let self, self.service?.requestID == requestID else { return }
+                switch event {
+                case .leaseAssigned, .leaseReleased, .leasesClearedOnDisconnect:
+                    guard requestID != nil else { return }
+                case .statusChanged, .logEvent:
+                    break
+                }
+                self.handle(event: event)
             }
         }
     }
@@ -69,6 +170,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     public var canUsePrimaryButton: Bool {
+        guard !isMaintainingHelper else { return false }
         switch status {
         case .starting, .stopping:
             return false
@@ -78,6 +180,7 @@ public final class AppViewModel: ObservableObject {
     }
 
     public var canRepairHelper: Bool {
+        guard !isMaintainingHelper else { return false }
         switch status {
         case .stopped, .error:
             return true
@@ -108,24 +211,67 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func refreshInterfaces() async throws {
-        let previousSelectedId = selectedInterface?.id
-        interfaces = try interfaceProvider.wiredIPv4Interfaces()
+        let previousAdapters = Set(interfaces.map(\.systemInterfaceId))
+        let previousSelectedInterface = selectedInterface
+        let refreshedInterfaces = try interfaceProvider.wiredIPv4Interfaces()
+        interfaces = refreshedInterfaces
         restoreSettingsIfNeeded()
-        if let previousSelectedId, !interfaces.contains(where: { $0.id == previousSelectedId }), status == .running {
-            try await stopService(reason: "所选网卡已断开，DHCP 服务已停止")
-            selectedInterface = interfaces.first
+        pruneExpiredLeases()
+
+        // A bind uses the exact interface and address captured by preflight.
+        // A transient list update must not select a different NIC mid-command.
+        if status == .starting || status == .stopping {
+            hasCompletedInitialInterfaceRefresh = true
             return
         }
-        if selectedInterface == nil {
+
+        if let previousSelectedInterface {
+            if let matching = matchingInterface(for: previousSelectedInterface, in: interfaces) {
+                selectedInterface = matching
+                // The running service observes link changes directly and confirms
+                // the reset via XPC. A stopped service has only the UI's saved leases.
+                if status == .stopped, leaseDurationMinutes == 0, !leases.isEmpty,
+                   interfaceProvider.linkStatesByInterfaceId()[matching.systemInterfaceId] == false {
+                    leases.removeAll()
+                    logs.insert("网卡 \(matching.displayName) 已断开，已释放保留的租约", at: 0)
+                }
+                if isWaitingForReconnect {
+                    resumeAfterReconnect(with: matching)
+                    hasCompletedInitialInterfaceRefresh = true
+                    return
+                }
+                if status == .running {
+                    hasCompletedInitialInterfaceRefresh = true
+                    return
+                }
+            } else {
+                if status == .running {
+                    beginReconnectGrace(for: previousSelectedInterface)
+                    hasCompletedInitialInterfaceRefresh = true
+                    return
+                }
+                selectedInterface = interfaces.first
+            }
+        }
+        if selectedInterface == nil, pendingInterfaceSettings == nil {
             selectedInterface = interfaces.first
         }
-        populateDefaultsForSelectionChange(previousSelectedId: previousSelectedId)
+        populateDefaults(force: false)
         recalculatePool()
+
+        let wasInitialized = hasCompletedInitialInterfaceRefresh
+        hasCompletedInitialInterfaceRefresh = true
+        // An address added to an existing adapter, or the insertion of an
+        // unrelated adapter, must never start DHCP on the selected network.
+        if wasInitialized, status == .stopped, !isMaintainingHelper, autoStartOnInterfaceAttach,
+           let selectedInterface, !previousAdapters.contains(selectedInterface.systemInterfaceId) {
+            await autoStartServiceIfPossible(triggerInterface: selectedInterface)
+        }
     }
 
     public func recalculatePool() {
         guard let selectedInterface else {
-            poolRangeText = "未找到已配置 IPv4 的有线网卡"
+            poolRangeText = interfaces.isEmpty ? "未找到可用于 DHCP 的有线网卡" : "请选择要使用的有线网卡"
             errorMessage = nil
             return
         }
@@ -170,26 +316,82 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func startService() async throws {
-        let config = try await runStartupPreflight()
+        // Enter the transitional state synchronously, before the first `await`,
+        // so the primary button is disabled and a second tap cannot launch a
+        // concurrent start during the (potentially slow) preflight scan.
+        guard canEditConfiguration, !isMaintainingHelper else { return }
+        startAttemptGeneration &+= 1
+        let generation = startAttemptGeneration
+        cancelReconnectGrace()
+        pruneExpiredLeases()
+        if service != nil { bindService(nil) }
         status = .starting
-        try await withTimeout(seconds: startTimeoutSeconds) {
-            try await self.helperClient.start(config: config)
+        do {
+            let config = try await runStartupPreflight(generation: generation)
+            guard generation == startAttemptGeneration else { throw CancellationError() }
+            if config.releaseOnDisconnect, !leases.isEmpty,
+               interfaceProvider.linkStatesByInterfaceId()[config.interfaceId] == false {
+                leases.removeAll()
+            }
+            let retainedLeases = retainedLeasesForStart(config: config)
+            try await startHelper(config: config, retainedLeases: retainedLeases, generation: generation)
+            guard generation == startAttemptGeneration else { throw CancellationError() }
+            // Preserve any ACK received during startup, but drop rows that
+            // the new address pool cannot serve.
+            leases = retainedLeasesForStart(config: config)
+            errorMessage = nil
+            status = .running
+            if let bound = servingInterface(for: config), bound.subnetMask == selectedInterface?.subnetMask {
+                selectedInterface = bound
+            } else if let selectedInterface {
+                beginReconnectGrace(for: selectedInterface)
+            }
+            logs.insert("DHCP 服务已启动", at: 0)
+        } catch {
+            guard generation == startAttemptGeneration else { throw CancellationError() }
+            bindService(nil)
+            // Roll back so configuration stays editable and the error surfaces.
+            status = .stopped
+            reconcileStoppedSelection()
+            throw error
         }
-        status = .running
-        logs.insert("DHCP 服务已启动", at: 0)
     }
 
     public func stopService() async throws {
+        guard status != .stopping else { return }
+        startAttemptGeneration &+= 1
+        let generation = startAttemptGeneration
+        let pending = pendingStart
+        pendingStart = nil
+        pending?.task.cancel()
+        cancelReconnectGrace()
+        pruneExpiredLeases()
         status = .stopping
-        try await helperClient.stop()
+        do {
+            try await helperClient.stop(requestID: pending?.requestID)
+        } catch {
+            if generation == startAttemptGeneration {
+                bindService(nil)
+                status = .error(error.localizedDescription)
+            }
+            throw error
+        }
+        guard generation == startAttemptGeneration else { return }
+        bindService(nil)
         status = .stopped
-        leases.removeAll()
+        reconcileStoppedSelection()
         logs.insert("DHCP 服务已停止", at: 0)
-        logs.insert("已清空本机租约记录；对端 BMC 需重新 DHCP 或等待短租约过期", at: 0)
+        if leases.isEmpty {
+            logs.insert("当前没有未到期租约需要保留", at: 0)
+        } else {
+            logs.insert("已保留未到期租约 \(leases.count) 条，关闭 App 前可继续按原 IP 访问 BMC", at: 0)
+        }
     }
 
     public func repairHelper() async {
         guard canRepairHelper else { return }
+        isMaintainingHelper = true
+        defer { isMaintainingHelper = false }
         do {
             try await helperClient.repairHelperRegistration()
             status = .stopped
@@ -205,10 +407,9 @@ public final class AppViewModel: ObservableObject {
 
     public func uninstallHelper() async {
         guard canUninstallHelper else { return }
+        isMaintainingHelper = true
+        defer { isMaintainingHelper = false }
         do {
-            if status == .running {
-                try await stopService()
-            }
             try await helperClient.uninstallHelperRegistration()
             status = .stopped
             errorMessage = nil
@@ -223,16 +424,26 @@ public final class AppViewModel: ObservableObject {
 
     public func resetConfiguration() {
         settingsStore.reset()
+        pendingInterfaceSettings = nil
+        if selectedInterface == nil { selectedInterface = interfaces.first }
         startIPText = ""
         endIPText = ""
         subnetMaskText = ""
         gatewayText = ""
         dnsText = ""
+        isRestoringSettings = true
+        leaseDurationMinutes = 0
+        isRestoringSettings = false
         errorMessage = nil
         diagnosticsExportMessage = nil
         populateDefaults(force: true)
         recalculatePool()
         logs.insert("配置已重置为当前网卡默认值", at: 0)
+    }
+
+    public func clearLeases() {
+        leases.removeAll()
+        logs.insert("已手动清空租约记录", at: 0)
     }
 
     public func exportDiagnostics(to directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")) {
@@ -275,14 +486,17 @@ public final class AppViewModel: ObservableObject {
     }
 
     public func handlePrimaryButton() async {
+        // Ignore taps while a start/stop transition is already in flight.
+        guard canUsePrimaryButton else { return }
         do {
             if status == .running {
                 try await stopService()
             } else {
                 try await startService()
             }
+        } catch is CancellationError {
+            return
         } catch {
-            status = .stopped
             errorMessage = error.localizedDescription
         }
     }
@@ -290,33 +504,115 @@ public final class AppViewModel: ObservableObject {
     public func handle(event: HelperEvent) {
         switch event {
         case .statusChanged(let status):
-            self.status = status
+            // Start/stop replies are scoped to the current command. A queued
+            // status notification cannot undo a subsequent stop or restart.
             if case .error(let message) = status {
+                // A service failure can arrive before its start reply. Invalidate
+                // the attempt now so a late success cannot put the UI back in
+                // running state with no event binding.
+                if self.status == .starting {
+                    startAttemptGeneration &+= 1
+                    if let pending = pendingStart {
+                        pendingStart = nil
+                        pending.task.cancel()
+                        let generation = startAttemptGeneration
+                        Task { [weak self] in
+                            guard let self, self.startAttemptGeneration == generation else { return }
+                            try? await self.helperClient.stop(requestID: pending.requestID)
+                        }
+                    }
+                }
+                cancelReconnectGrace()
+                bindService(nil)
+                self.status = status
                 errorMessage = message
             }
         case .leaseAssigned(let lease):
-            leases.removeAll { $0.clientMacAddress == lease.clientMacAddress }
-            leases.append(lease)
-            leases.sort { $0.assignedAddress < $1.assignedAddress }
+            let now = Date()
+            guard lease.state == .acknowledged, lease.expiresAt > now else { return }
+            // A queued notification from the old subnet may arrive after the
+            // picker has switched or after the next helper has already started.
+            if let config = service?.config {
+                guard lease.assignedAddress >= config.poolStart, lease.assignedAddress <= config.poolEnd,
+                      lease.assignedAddress != config.serverAddress else { return }
+            } else if let selectedInterface {
+                let mask = (try? IPv4Address(normalizedAddressInput(subnetMaskText))) ?? selectedInterface.subnetMask
+                guard lease.assignedAddress != selectedInterface.ipv4Address,
+                      lease.assignedAddress.isInSameSubnet(as: selectedInterface.ipv4Address, mask: mask) else { return }
+            }
+            if leases.contains(where: { ($0.id == lease.id || $0.assignedAddress == lease.assignedAddress) && $0.assignedAt > lease.assignedAt }) { return }
+            leases = (leases.filter {
+                $0.expiresAt > now && $0.id != lease.id && $0.assignedAddress != lease.assignedAddress
+            } + [lease]).sorted { $0.assignedAddress < $1.assignedAddress }
+        case .leasesClearedOnDisconnect:
+            guard leaseDurationMinutes == 0 else { return }
+            let count = leases.count
+            leases.removeAll()
+            logs.insert("网线已断开，已释放 \(count) 条租约，DHCP 继续监听", at: 0)
+        case .leaseReleased(let lease):
+            leases.removeAll { $0.id == lease.id && $0.assignedAddress == lease.assignedAddress && $0.assignedAt <= lease.assignedAt }
+            logs.insert("收到客户端释放：\(lease.clientMacAddress) -> \(lease.assignedAddress.description)，已从活动租约中移除", at: 0)
         case .logEvent(let message):
             logs.insert(message, at: 0)
         }
     }
 
-    private func runStartupPreflight() async throws -> DHCPConfig {
+    private func runStartupPreflight(generation: UInt64) async throws -> DHCPConfig {
         do {
-            let config = try makeCurrentConfig()
+            var config = try makeCurrentConfig()
             try await helperClient.prepareForStart()
-            let conflicts = await conflictChecker.usedAddresses(in: config)
-            guard conflicts.isEmpty else {
-                throw AppViewModelError.addressConflict(conflicts)
+            guard generation == startAttemptGeneration else { throw CancellationError() }
+            let current = try await validateStartup(config, generation: generation)
+            if let previous = selectedInterface, previous.subnetMask != current.subnetMask {
+                // A mask-only change preserves the adapter selection and user
+                // overrides. Recheck the resulting pool before starting the helper.
+                selectedInterface = current
+                refreshMaskDefaults(from: previous.subnetMask, to: current)
+                config = try makeCurrentConfig()
+                let confirmed = try await validateStartup(config, generation: generation)
+                guard confirmed.subnetMask == current.subnetMask else {
+                    throw AppViewModelError.interfaceChanged(config.interfaceId, config.serverAddress)
+                }
             }
             preflightStatusText = "启动前检查通过"
-            logs.insert("启动前检查通过", at: 0)
+            logs.insert("启动前检查通过，分配地址时会主动检查 ARP 冲突", at: 0)
             return config
         } catch {
+            guard generation == startAttemptGeneration else { throw CancellationError() }
             preflightStatusText = "启动前检查失败：\(error.localizedDescription)"
             throw error
+        }
+    }
+
+    private func validateStartup(_ config: DHCPConfig, generation: UInt64) async throws -> NetworkInterface {
+        let detected = try await conflictChecker.cachedUsedAddresses(in: config)
+        guard generation == startAttemptGeneration else { throw CancellationError() }
+        let conflicts = Set(detected.filter {
+            $0 >= config.poolStart && $0 <= config.poolEnd && $0 != config.serverAddress
+        }).sorted()
+        if !conflicts.isEmpty {
+            let error = AppViewModelError.addressConflict(conflicts)
+            logs.insert("已阻止 DHCP 启动：\(error.localizedDescription)", at: 0)
+            throw error
+        }
+        // An adapter notification can be waiting in the refresh debounce window.
+        let previous = interfaces
+        let latest = try await Task.detached(priority: .userInitiated) { [interfaceProvider] in
+            try interfaceProvider.wiredIPv4Interfaces()
+        }.value
+        guard generation == startAttemptGeneration else { throw CancellationError() }
+        if interfaces == previous { interfaces = latest }
+        guard let current = servingInterface(for: config),
+              let snapshot = servingInterface(for: config, in: latest),
+              current.subnetMask == snapshot.subnetMask else {
+            throw AppViewModelError.interfaceChanged(config.interfaceId, config.serverAddress)
+        }
+        return current
+    }
+
+    private func servingInterface(for config: DHCPConfig, in inventory: [NetworkInterface]? = nil) -> NetworkInterface? {
+        (inventory ?? interfaces).first {
+            $0.systemInterfaceId == config.interfaceId && $0.ipv4Address == config.serverAddress
         }
     }
 
@@ -334,56 +630,227 @@ public final class AppViewModel: ObservableObject {
             poolEnd: end,
             subnetMask: subnetMask,
             routerAddress: routerAddress,
-            dnsServers: try dnsServersFromText()
+            dnsServers: try dnsServersFromText(),
+            leaseDurationSeconds: leaseDurationMinutes == 0
+                ? 3_600
+                : TimeInterval(leaseDurationMinutes * 60),
+            releaseOnDisconnect: leaseDurationMinutes == 0
         )
     }
 
-    private func restoreSettingsIfNeeded() {
-        guard !hasLoadedSettings else {
-            return
-        }
-        hasLoadedSettings = true
+    // During start/stop, refreshes only update the inventory. Consume that
+    // snapshot when editing resumes without triggering attach auto-start.
+    private func reconcileStoppedSelection() {
+        guard hasCompletedInitialInterfaceRefresh, pendingInterfaceSettings == nil else { return }
+        let selection = selectedInterface.flatMap { matchingInterface(for: $0, in: interfaces) } ?? interfaces.first
+        if selection != selectedInterface { selectedInterface = selection }
+    }
 
-        let settings = settingsStore.load()
-        if let selectedInterfaceId = settings.selectedInterfaceId,
-           let savedInterface = interfaces.first(where: { $0.id == selectedInterfaceId }) {
-            selectedInterface = savedInterface
+    private func matchingInterface(for missingInterface: NetworkInterface, in candidates: [NetworkInterface]) -> NetworkInterface? {
+        if let exact = candidates.first(where: {
+            $0.systemInterfaceId == missingInterface.systemInterfaceId && $0.ipv4Address == missingInterface.ipv4Address
+        }) {
+            // Keep the original mask visible while the helper is still serving
+            // it. Stopping will reconcile the defaults with the new network.
+            if !canEditConfiguration, exact.subnetMask != missingInterface.subnetMask { return nil }
+            return exact
         }
-        if !settings.startIPText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            startIPText = settings.startIPText
+        // A running helper continues serving its original address. A second
+        // IPv4 on this adapter cannot stand in for the missing address.
+        guard canEditConfiguration else { return nil }
+        if let sameSystemInterface = candidates.first(where: { $0.systemInterfaceId == missingInterface.systemInterfaceId }) {
+            return sameSystemInterface
         }
-        if !settings.endIPText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            endIPText = settings.endIPText
-        }
-        if !settings.subnetMaskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            subnetMaskText = settings.subnetMaskText
-        }
-        if !settings.gatewayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            gatewayText = settings.gatewayText
-        }
-        if !settings.dnsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            dnsText = settings.dnsText
+        return candidates.first {
+            $0.displayName == missingInterface.displayName
+                && $0.ipv4Address == missingInterface.ipv4Address
+                && $0.subnetMask == missingInterface.subnetMask
         }
     }
 
-    private func persistSettings() {
-        settingsStore.save(DHCPToolAppSettings(
+    private func beginReconnectGrace(for interface: NetworkInterface) {
+        if isWaitingForReconnect {
+            return
+        }
+        isWaitingForReconnect = true
+        pendingReconnectInterface = interface
+        let graceSeconds = reconnectGraceSeconds
+        logs.insert("所选网卡 \(interface.displayName) 暂时不可用，DHCP 服务和未到期租约会继续保留；\(durationText(graceSeconds)) 秒后仍未恢复时会再次提示", at: 0)
+
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = Task { @MainActor [weak self] in
+            let nanoseconds = UInt64(max(0.01, graceSeconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled else { return }
+            self?.expireReconnectGrace(for: interface, graceSeconds: graceSeconds)
+        }
+    }
+
+    private func cancelReconnectGrace() {
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = nil
+        pendingReconnectInterface = nil
+        isWaitingForReconnect = false
+    }
+
+    private func resumeAfterReconnect(with interface: NetworkInterface) {
+        reconnectGraceTask?.cancel()
+        reconnectGraceTask = nil
+        pendingReconnectInterface = nil
+        isWaitingForReconnect = false
+        selectedInterface = interface
+        logs.insert("所选网卡 \(interface.displayName) 已恢复，原 DHCP 服务和租约继续使用", at: 0)
+    }
+
+    private func expireReconnectGrace(for interface: NetworkInterface, graceSeconds: TimeInterval) {
+        guard isWaitingForReconnect,
+              pendingReconnectInterface?.id == interface.id,
+              status == .running else {
+            return
+        }
+        reconnectGraceTask = nil
+        logs.insert("所选网卡 \(interface.displayName) 超过 \(durationText(graceSeconds)) 秒仍未恢复，DHCP 服务继续运行，未到期租约继续保留", at: 0)
+    }
+
+    private func autoStartServiceIfPossible(triggerInterface: NetworkInterface) async {
+        let interfaceName = triggerInterface.displayName
+        do {
+            try await startService()
+            logs.insert("检测到新有线网卡 \(interfaceName)，已自动启用 DHCP（可在配置中关闭）", at: 0)
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+            logs.insert("检测到新有线网卡 \(interfaceName)，自动启用 DHCP 失败：\(error.localizedDescription)", at: 0)
+        }
+    }
+
+    private func retainedLeasesForStart(config: DHCPConfig) -> [DHCPLease] {
+        let now = Date()
+        return leases.filter {
+            $0.state == .acknowledged
+                && $0.expiresAt > now
+                && $0.assignedAddress >= config.poolStart
+                && $0.assignedAddress <= config.poolEnd
+                && $0.assignedAddress != config.serverAddress
+        }
+    }
+
+    private func pruneExpiredLeases() {
+        let now = Date()
+        let originalCount = leases.count
+        leases.removeAll { $0.expiresAt <= now }
+        if originalCount != leases.count {
+            logs.insert("已清理到期租约 \(originalCount - leases.count) 条", at: 0)
+        }
+    }
+
+    private func scheduleLeaseExpiry() {
+        leaseExpiryTask?.cancel()
+        leaseExpiryTask = nil
+        guard let next = leases.map(\.expiresAt).min() else { return }
+        leaseExpiryTask = Task { @MainActor [weak self] in
+            let seconds = min(604_800, max(0, next.timeIntervalSinceNow))
+            do { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+            catch { return }
+            self?.pruneExpiredLeases()
+        }
+    }
+
+    private func durationText(_ seconds: TimeInterval) -> String {
+        if seconds.rounded() == seconds {
+            return "\(Int(seconds))"
+        }
+        if seconds < 1 {
+            return String(format: "%.2f", seconds)
+        }
+        return String(format: "%.1f", seconds)
+    }
+
+    private func matches(_ settings: DHCPToolAppSettings, on interface: NetworkInterface) -> Bool {
+        guard let id = settings.selectedInterfaceId else { return false }
+        if interface.id == id { return true }
+        // Older versions stored only the BSD name. Never migrate by name
+        // alone when the adapter now serves a different network.
+        guard id == interface.systemInterfaceId,
+              let start = try? IPv4Address(normalizedAddressInput(settings.startIPText)),
+              let end = try? IPv4Address(normalizedAddressInput(settings.endIPText)) else { return false }
+        return start.isInSameSubnet(as: interface.ipv4Address, mask: interface.subnetMask)
+            && end.isInSameSubnet(as: interface.ipv4Address, mask: interface.subnetMask)
+    }
+
+    private func restoreSettingsIfNeeded() {
+        if !hasLoadedSettings {
+            hasLoadedSettings = true
+            let settings = settingsStore.load()
+            isRestoringSettings = true
+            autoStartOnInterfaceAttach = settings.autoStartOnInterfaceAttach
+            reconnectGraceSeconds = max(0.05, min(300, settings.reconnectGraceSeconds))
+            leaseDurationMinutes = min(10_080, max(0, settings.leaseDurationMinutes))
+            isRestoringSettings = false
+            if settings.selectedInterfaceId != nil { pendingInterfaceSettings = settings }
+        }
+        // A USB adapter may not be enumerated on the first refresh. Do not
+        // apply its pool or auto-start on another adapter or secondary IP.
+        guard canEditConfiguration, let settings = pendingInterfaceSettings else { return }
+        let candidates = interfaces.filter { matches(settings, on: $0) }
+        // Multiple matches require an explicit choice. Selection then restores
+        // the same pool using the same logic as automatic selection.
+        if candidates.count == 1 { selectedInterface = candidates.first }
+    }
+
+    private func restorePool(_ settings: DHCPToolAppSettings, on savedInterface: NetworkInterface) {
+        isRestoringSettings = true
+        defer { isRestoringSettings = false }
+        populateDefaults(force: true)
+
+        let savedStart = try? IPv4Address(normalizedAddressInput(settings.startIPText))
+        let savedEnd = try? IPv4Address(normalizedAddressInput(settings.endIPText))
+        let mask = (try? IPv4Address(normalizedAddressInput(settings.subnetMaskText))) ?? savedInterface.subnetMask
+        let previous = defaultRange(for: savedInterface.ipv4Address, mask: mask)
+        usesCustomPool = settings.usesCustomPool == true || (
+            (savedStart != nil && savedStart?.description != previous.start) ||
+            (savedEnd != nil && savedEnd?.description != previous.end)
+        )
+        // With no saved system mask there is no evidence of an override.
+        // Validate the custom pool against the live adapter before starting.
+        usesCustomSubnetMask = settings.usesCustomSubnetMask ?? (
+            settings.interfaceSubnetMaskText.map { $0 != mask.description } ?? false
+        )
+        if usesCustomSubnetMask { subnetMaskText = mask.description }
+        if usesCustomPool {
+            if let savedStart { startIPText = savedStart.description }
+            if let savedEnd { endIPText = savedEnd.description }
+        } else if usesCustomSubnetMask {
+            startIPText = previous.start
+            endIPText = previous.end
+        }
+    }
+
+    private func persistSettings(preservingPoolFrom saved: DHCPToolAppSettings? = nil) {
+        guard !isRestoringSettings else { return }
+        var settings = saved ?? DHCPToolAppSettings(
             selectedInterfaceId: selectedInterface?.id,
             startIPText: startIPText,
             endIPText: endIPText,
             subnetMaskText: subnetMaskText,
+            interfaceSubnetMaskText: selectedInterface?.subnetMask.description,
+            usesCustomPool: usesCustomPool,
+            usesCustomSubnetMask: usesCustomSubnetMask,
             gatewayText: gatewayText,
             dnsText: dnsText
-        ))
+        )
+        settings.autoStartOnInterfaceAttach = autoStartOnInterfaceAttach
+        settings.reconnectGraceSeconds = reconnectGraceSeconds
+        settings.leaseDurationMinutes = leaseDurationMinutes
+        settingsStore.save(settings)
     }
 
-    private func populateDefaultsIfNeeded() {
-        populateDefaults(force: false)
-    }
-
-    private func populateDefaultsForSelectionChange(previousSelectedId: String?) {
-        let didSelectDifferentAddress = previousSelectedId != nil && previousSelectedId != selectedInterface?.id
-        populateDefaults(force: didSelectDifferentAddress)
+    private func persistSettingsIfLoaded() {
+        guard hasLoadedSettings else { return }
+        // Preference changes must not persist incomplete fields or replace a
+        // pending adapter's pool. Only recalculatePool saves a validated range.
+        persistSettings(preservingPoolFrom: settingsStore.load())
     }
 
     private func populateDefaults(force: Bool) {
@@ -391,42 +858,48 @@ public final class AppViewModel: ObservableObject {
             return
         }
 
-        if force || normalizedAddressInput(subnetMaskText).isEmpty {
+        applyingDefaults = true
+        defer { applyingDefaults = false }
+        if force {
+            usesCustomPool = false
+            usesCustomSubnetMask = false
             subnetMaskText = selectedInterface.subnetMask.description
+            let defaults = defaultRange(for: selectedInterface.ipv4Address, mask: selectedInterface.subnetMask)
+            startIPText = defaults.start
+            endIPText = defaults.end
         }
 
         if force || normalizedAddressInput(gatewayText).isEmpty {
-            gatewayText = selectedInterface.gatewayAddress?.description ?? selectedInterface.ipv4Address.description
+            gatewayText = selectedInterface.gatewayAddress?.description ?? ""
         }
 
         if force || normalizedAddressInput(dnsText).isEmpty {
             dnsText = selectedInterface.dnsServers.map(\.description).joined(separator: ", ")
         }
+    }
 
-        let mask = (try? IPv4Address(normalizedAddressInput(subnetMaskText))) ?? selectedInterface.subnetMask
-        let network = selectedInterface.ipv4Address.networkAddress(mask: mask)
-        let broadcast = selectedInterface.ipv4Address.broadcastAddress(mask: mask)
-        let server = selectedInterface.ipv4Address
+    private func defaultRange(for server: IPv4Address, mask: IPv4Address) -> (start: String, end: String) {
+        let network = server.networkAddress(mask: mask)
+        let broadcast = server.broadcastAddress(mask: mask)
+        guard broadcast.rawValue - network.rawValue > 2 else { return ("", "") }
+        let last = IPv4Address(rawValue: broadcast.rawValue - 1)
+        let first = server < last ? server.advanced(by: 1) : network.advanced(by: 1)
+        let end = server == last ? IPv4Address(rawValue: last.rawValue - 1) : last
+        return (first.description, end.description)
+    }
 
-        if force || normalizedAddressInput(startIPText).isEmpty {
-            let firstCandidate: IPv4Address
-            if server.rawValue + 1 < broadcast.rawValue {
-                firstCandidate = server.advanced(by: 1)
-            } else {
-                firstCandidate = network.advanced(by: 1)
-            }
-
-            if firstCandidate != server, firstCandidate > network, firstCandidate < broadcast {
-                startIPText = firstCandidate.description
-            }
+    private func refreshMaskDefaults(from oldMask: IPv4Address, to new: NetworkInterface) {
+        guard !usesCustomSubnetMask, oldMask != new.subnetMask else { return }
+        applyingDefaults = true
+        defer { applyingDefaults = false }
+        subnetMaskText = new.subnetMask.description
+        if !usesCustomPool {
+            let current = defaultRange(for: new.ipv4Address, mask: new.subnetMask)
+            startIPText = current.start
+            endIPText = current.end
         }
-
-        if force || normalizedAddressInput(endIPText).isEmpty {
-            let lastUsable = IPv4Address(rawValue: broadcast.rawValue - 1)
-            if lastUsable != server, lastUsable > network, lastUsable < broadcast {
-                endIPText = lastUsable.description
-            }
-        }
+        leases.removeAll { !$0.assignedAddress.isInSameSubnet(as: new.ipv4Address, mask: new.subnetMask) }
+        recalculatePool()
     }
 
     private func normalizedAddressInput(_ value: String) -> String {
@@ -471,6 +944,52 @@ public final class AppViewModel: ObservableObject {
             }
         }
     }
+
+    private func startHelper(config: DHCPConfig, retainedLeases: [DHCPLease], generation: UInt64) async throws {
+        let requestID = UUID()
+        bindService((requestID, config))
+        let helperClient = helperClient
+        let startTask = Task { @MainActor [weak self] in
+            try Task.checkCancellation()
+            guard let bound = self?.servingInterface(for: config),
+                  bound.subnetMask == self?.selectedInterface?.subnetMask else {
+                throw AppViewModelError.interfaceChanged(config.interfaceId, config.serverAddress)
+            }
+            try await helperClient.start(
+                config: config,
+                retainedLeases: retainedLeases,
+                requestID: requestID
+            )
+            // Some helpers finish binding after the cancellation and the
+            // first stop have both returned. Clean up that request only.
+            if Task.isCancelled, let self,
+               self.startAttemptGeneration == generation || self.status == .stopped || self.status == .stopping || self.isError {
+                try? await helperClient.stop(requestID: requestID)
+            }
+        }
+        pendingStart = (requestID, startTask)
+        defer {
+            if pendingStart?.requestID == requestID { pendingStart = nil }
+        }
+
+        do {
+            try await withTimeout(seconds: startTimeoutSeconds) {
+                try await startTask.value
+            }
+        } catch {
+            guard generation == startAttemptGeneration else { throw CancellationError() }
+            guard case AppViewModelError.startTimeout = error else {
+                startTask.cancel()
+                throw error
+            }
+
+            startTask.cancel()
+            Task {
+                try? await helperClient.stop(requestID: requestID)
+            }
+            throw error
+        }
+    }
 }
 
 private final class TimeoutRace<T: Sendable>: @unchecked Sendable {
@@ -513,6 +1032,7 @@ private final class TimeoutRace<T: Sendable>: @unchecked Sendable {
 public enum AppViewModelError: Error, LocalizedError, Sendable {
     case addressConflict([IPv4Address])
     case missingInterface
+    case interfaceChanged(String, IPv4Address)
     case startTimeout
 
     public var errorDescription: String? {
@@ -522,7 +1042,9 @@ public enum AppViewModelError: Error, LocalizedError, Sendable {
             let suffix = addresses.count > 5 ? " 等 \(addresses.count) 个地址" : ""
             return "地址池已有设备响应：\(text)\(suffix)"
         case .missingInterface:
-            return "请先选择有线网卡"
+            return "请先选择网络接口"
+        case .interfaceChanged(let interface, let address):
+            return "网卡 \(interface) 或地址 \(address) 已不可用，请重新选择后启动 DHCP"
         case .startTimeout:
             return "启动 DHCP 超时，请确认后台 Helper 已授权后重试"
         }

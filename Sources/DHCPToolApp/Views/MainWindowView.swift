@@ -48,6 +48,8 @@ struct MainWindowView: View {
             .buttonStyle(.borderedProminent)
             .disabled(!viewModel.canUsePrimaryButton)
             .keyboardShortcut(.return, modifiers: [.command])
+            .accessibilityLabel(Text(viewModel.primaryButtonTitle))
+            .accessibilityIdentifier("primary-dhcp-button")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
@@ -120,6 +122,16 @@ struct MainWindowView: View {
                 isEnabled: viewModel.canEditConfiguration
             ) {
                 viewModel.resetConfiguration()
+            }
+
+            MaintenanceActionRow(
+                title: "清空租约记录",
+                subtitle: "仅手动清空 App 内保留租约",
+                systemImage: "list.bullet.rectangle.portrait",
+                tint: ModernUI.cyan,
+                isEnabled: !viewModel.leases.isEmpty
+            ) {
+                viewModel.clearLeases()
             }
 
             Divider()
@@ -261,20 +273,46 @@ struct MainWindowView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
-                    Spacer(minLength: 0)
                 }
+
+                HStack(spacing: 8) {
+                    Text("DHCP 租期")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("0", value: $viewModel.leaseDurationMinutes, format: .number)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 76)
+                        .disabled(!viewModel.canEditConfiguration)
+                    Text("分钟")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Toggle(isOn: $viewModel.autoStartOnInterfaceAttach) {
+                        Text("插入有线网卡自动启用")
+                            .font(.callout)
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .help("默认开启。仅当新插入的有线网卡被选中时，才会在该网卡上自动启动 DHCP。")
+                }
+                .help("0 表示网线断开立即释放服务端租约，在线时向设备发送 60 分钟租期。填 5 则保留地址 5 分钟，重新接入并确认是原设备后再保留 5 分钟。设备端的租期在 DHCP 续租时更新。")
             }
         }
     }
 
     private var configurationPicker: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text("有线网卡")
+            Text("网络接口")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Picker("有线网卡", selection: $viewModel.selectedInterface) {
-                if viewModel.interfaces.isEmpty {
+            Picker("网络接口", selection: $viewModel.selectedInterface) {
+                if let bound = viewModel.selectedInterface, !viewModel.canEditConfiguration,
+                   !viewModel.interfaces.contains(bound) {
+                    Text(interfaceLabel(bound) + "（等待恢复）").tag(Optional(bound))
+                } else if viewModel.interfaces.isEmpty {
                     Text("未检测到有线网卡").tag(Optional<DHCPToolShared.NetworkInterface>.none)
+                } else if viewModel.selectedInterface == nil {
+                    Text("等待上次使用的网卡或选择其他接口").tag(Optional<DHCPToolShared.NetworkInterface>.none)
                 }
                 ForEach(viewModel.interfaces) { item in
                     Text(interfaceLabel(item)).tag(Optional(item))

@@ -18,7 +18,7 @@ let package = Package(
     targets: [
         .target(name: "DHCPToolShared"),
         .target(name: "DHCPServerCore", dependencies: ["DHCPToolShared"]),
-        .target(name: "BMCDiscoveryCore", dependencies: ["DHCPToolShared"]),
+        .target(name: "BMCDiscoveryCore", dependencies: ["DHCPToolShared", "DHCPServerCore"]),
         .target(name: "DHCPToolAppCore", dependencies: ["DHCPToolShared", "DHCPServerCore", "BMCDiscoveryCore"]),
         .executableTarget(
             name: "DHCPToolApp",

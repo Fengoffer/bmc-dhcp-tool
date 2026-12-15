@@ -1,4 +1,5 @@
 import DHCPToolShared
+import DHCPServerCore
 import Foundation
 
 public struct DiscoveryInterfaceAlias: Equatable, Sendable {
@@ -13,6 +14,7 @@ public struct DiscoveryInterfaceAlias: Equatable, Sendable {
 
 public final class DiscoveryAliasManager: @unchecked Sendable {
     public typealias CommandRunner = @Sendable ([String]) async throws -> Void
+    public typealias OccupancyProbe = @Sendable (IPv4Address, String) async throws -> Bool
 
     public static let defaultCommandRunner: CommandRunner = { arguments in
         let process = Process()
@@ -25,39 +27,72 @@ public final class DiscoveryAliasManager: @unchecked Sendable {
         }
     }
 
-    private let commandRunner: CommandRunner
+    public static let defaultOccupancyProbe: OccupancyProbe = { address, interfaceId in
+        try await ARPAddressConflictProbe().isAddressInUse(address, on: interfaceId)
+    }
 
-    public init(commandRunner: @escaping CommandRunner = DiscoveryAliasManager.defaultCommandRunner) {
+    private let commandRunner: CommandRunner
+    private let occupancyProbe: OccupancyProbe
+
+    public init(
+        occupancyProbe: @escaping OccupancyProbe = DiscoveryAliasManager.defaultOccupancyProbe,
+        commandRunner: @escaping CommandRunner = DiscoveryAliasManager.defaultCommandRunner
+    ) {
         self.commandRunner = commandRunner
+        self.occupancyProbe = occupancyProbe
     }
 
     public static func aliases(for targets: [DiscoveryTarget]) -> [DiscoveryInterfaceAlias] {
         var aliasesByPrefix: [String: DiscoveryInterfaceAlias] = [:]
         for target in targets {
             let prefix = subnetPrefix(for: target.address)
-            guard aliasesByPrefix[prefix] == nil,
-                  let address = try? IPv4Address("\(prefix).1"),
+            let host = target.address.rawValue & 0xff
+            guard host != 1,
                   let mask = try? IPv4Address("255.255.255.0") else {
                 continue
             }
-            aliasesByPrefix[prefix] = DiscoveryInterfaceAlias(address: address, subnetMask: mask)
+            if let existing = aliasesByPrefix[prefix], existing.address >= target.address {
+                continue
+            }
+            aliasesByPrefix[prefix] = DiscoveryInterfaceAlias(address: target.address, subnetMask: mask)
         }
         return aliasesByPrefix.values.sorted { $0.address < $1.address }
     }
 
-    public func apply(aliases: [DiscoveryInterfaceAlias], interfaceId: String) async throws {
-        for alias in aliases {
-            try await commandRunner([
-                interfaceId,
-                "alias",
-                alias.address.description,
-                alias.subnetMask.description
-            ])
+    @discardableResult
+    public func apply(
+        aliases: [DiscoveryInterfaceAlias],
+        interfaceId: String
+    ) async throws -> [DiscoveryInterfaceAlias] {
+        var appliedAliases: [DiscoveryInterfaceAlias] = []
+        do {
+            for alias in aliases {
+                if try await occupancyProbe(alias.address, interfaceId) {
+                    continue
+                }
+                try await commandRunner([
+                    interfaceId,
+                    "alias",
+                    alias.address.description,
+                    alias.subnetMask.description
+                ])
+                appliedAliases.append(alias)
+            }
+            return appliedAliases
+        } catch {
+            for alias in appliedAliases.reversed() {
+                try? await commandRunner([
+                    interfaceId,
+                    "-alias",
+                    alias.address.description
+                ])
+            }
+            throw error
         }
     }
 
     public func remove(aliases: [DiscoveryInterfaceAlias], interfaceId: String) async throws {
-        for alias in aliases {
+        for alias in aliases.reversed() {
             try await commandRunner([
                 interfaceId,
                 "-alias",

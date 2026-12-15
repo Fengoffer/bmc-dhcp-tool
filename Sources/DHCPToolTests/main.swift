@@ -2,7 +2,7 @@ import Foundation
 
 let filters = CommandLine.arguments.dropFirst().drop { $0 != "--filter" }.dropFirst()
 let filter = filters.first
-let allTests = packageSmokeTests + sharedCoreTests + leaseAllocatorTests + dhcpPacketTests + dhcpResponseEngineTests + xpcPayloadTests + networkInterfaceProviderTests + helperRegistrationTests + poolConflictCheckerTests + fieldGuideTests + diagnosticsExporterTests + vendorLookupTests + statusPresentationTests + appViewModelTests + dhcpServiceRunnerTests + helperEventHandlingTests + discoveryModelTests + discoveryTargetGeneratorTests + discoveryResultStoreTests + activeIPProbeRunnerTests + passiveARPWatcherTests + passivePacketParserTests + discoveryViewModelTests + discoveryAliasManagerTests
+let allTests = packageSmokeTests + sharedCoreTests + leaseAllocatorTests + dhcpPacketTests + dhcpResponseEngineTests + arpAddressConflictProbeTests + xpcPayloadTests + networkInterfaceProviderTests + networkInterfaceRefreshCoordinatorTests + helperRegistrationTests + poolConflictCheckerTests + fieldGuideTests + diagnosticsExporterTests + vendorLookupTests + statusPresentationTests + appViewModelTests + dhcpServiceRunnerTests + cableSwitchTests + helperEventHandlingTests + discoveryModelTests + discoveryTargetGeneratorTests + discoveryResultStoreTests + activeIPProbeRunnerTests + passiveARPWatcherTests + passivePacketParserTests + discoveryViewModelTests + discoveryAliasManagerTests
 let selectedTests = allTests.filter { test in
     guard let filter else { return true }
     return test.name.contains(filter)
@@ -34,4 +34,8 @@ Task {
     }
 }
 
-dispatchMain()
+// Keep MainActor work on the main thread as in the macOS app. dispatchMain()
+// can move the main queue between worker threads in this command-line runner.
+RunLoop.main.run()
+// The test task exits explicitly. An unexpectedly stopped loop is a failure.
+Foundation.exit(1)

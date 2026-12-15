@@ -38,6 +38,7 @@ struct LeaseTableView: View {
             .width(min: 110, ideal: 128, max: 190)
             TableColumn("时间") { lease in
                 Text(lease.assignedAt, style: .time)
+                    .help("分配于 \(lease.assignedAt.formatted(date: .abbreviated, time: .standard))，服务端保留至 \(lease.expiresAt.formatted(date: .abbreviated, time: .standard))")
             }
             .width(min: 64, ideal: 72, max: 90)
             TableColumn("操作") { lease in
