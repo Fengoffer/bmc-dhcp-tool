@@ -1,0 +1,14 @@
+[package]
+name = "bmc-dhcp-platform"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bmc-dhcp-core = { path = "../bmc-dhcp-core" }
+ctrlc = "3"
+get_if_addrs = "0.5"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

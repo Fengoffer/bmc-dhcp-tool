@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bmc-dhcp-core",
+    "crates/bmc-dhcp-platform",
+    "crates/bmc-dhcp-cli",
+]

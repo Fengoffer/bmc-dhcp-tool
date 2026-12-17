@@ -2,6 +2,7 @@
 .superpowers/
 .worktrees/
 .build/
-docs/
+/docs/superpowers/
+/cross-platform/target/
 dist/
 packages/

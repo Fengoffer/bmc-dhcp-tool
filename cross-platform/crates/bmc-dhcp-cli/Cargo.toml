@@ -1,0 +1,25 @@
+[package]
+name = "bmc-dhcp-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "bmc-dhcp"
+path = "src/main.rs"
+
+[dependencies]
+bmc-dhcp-core = { path = "../bmc-dhcp-core" }
+bmc-dhcp-platform = { path = "../bmc-dhcp-platform" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[package.metadata.generate-rpm]
+name = "bmc-dhcp"
+license = "Proprietary"
+summary = "BMC maintenance DHCP helper CLI"
+auto-req = "disabled"
+require-sh = false
+assets = [
+    { source = "target/release/bmc-dhcp", dest = "/usr/bin/bmc-dhcp", mode = "755" },
+]

@@ -1,5 +1,29 @@
 # DHCP 工具
 
+通过隔离的有线链路给服务器 BMC 分配临时 IPv4 地址，或查找已设置固定地址的管理口。请勿在办公网、生产网或已有 DHCP 服务的网络中启动 DHCP。
+
+| 系统 | 下载 1.1.0 | 使用方式 |
+| --- | --- | --- |
+| Windows 10/11 x64 | [安装版 EXE](https://github.com/Fengoffer/bmc-dhcp-tool/releases/download/v1.1.0-desktop/DHCPTool-1.1.0-win-x64-Setup.exe) | 按向导安装到当前用户目录 |
+| Windows 10/11 x64 | [绿色版 ZIP](https://github.com/Fengoffer/bmc-dhcp-tool/releases/download/v1.1.0-desktop/DHCPTool-1.1.0-win-x64-Portable.zip) | 完整解压，运行 `DHCPTool.exe`，保留 `portable.flag` |
+| macOS 13+ · Apple Silicon 和 Intel | [通用版 DMG](https://github.com/Fengoffer/bmc-dhcp-tool/releases/download/v1.1.0/DHCP.dmg) | 将应用拖入“应用程序” |
+
+[查看桌面版发布说明](https://github.com/Fengoffer/bmc-dhcp-tool/releases/tag/v1.1.0-desktop) · [SHA-256 校验清单](https://github.com/Fengoffer/bmc-dhcp-tool/releases/download/v1.1.0-desktop/SHA256SUMS.txt)
+
+## Windows 桌面版
+
+Windows 移植版沿用 macOS 的 DHCP 分配和 IP 探测两个工作区。运行需要 .NET Framework 4.8 或更高版本。程序未进行代码签名。请先核对校验值。详见 [Windows 使用说明](windows/使用说明.txt) 和 [构建与验证](windows/README.md)。
+
+Windows 版直接在应用内运行 DHCP。主动探测使用直连 ARP，被动监听读取本机邻居表。临时添加地址需要管理员权限。完整硬件链路仍需现场验证。
+
+![Windows DHCP 分配界面](screenshots/windows-dhcp.png)
+
+![Windows IP 探测界面，使用示例数据](screenshots/windows-discovery.png)
+
+另有独立的 [Rust 跨平台命令行项目](cross-platform/README.md)，可用于开发与验证。
+
+## macOS 版
+
 DHCP 工具是一款面向 macOS 的中文图形化 BMC 临时地址工具。它适合服务器直连维护场景：Mac 通过有线网卡连接服务器 BMC 管理口，应用在隔离链路上提供临时 DHCP 地址分配，并辅助发现固定地址的 BMC。
 
 从 [GitHub Releases](https://github.com/Fengoffer/bmc-dhcp-tool/releases/latest) 下载 `DHCP.dmg`。支持 macOS 13 及以上版本，Apple Silicon 和 Intel Mac 使用同一个安装包。
